@@ -7,7 +7,7 @@ const BASE_URL =
 const NUM_PAGES = 150; // Changed to 10 for testing multiple pages
 const FILE_NAME = "schools.csv";
 const AUTH_FILE = "auth.json";
-const CONCURRENT_BROWSERS = 10; // Number of browsers to run simultaneously
+const CONCURRENT_BROWSERS = 5; // Number of browsers to run simultaneously
 
 // 🎭 Fake fingerprints pool
 const USER_AGENTS = [
@@ -18,10 +18,10 @@ const USER_AGENTS = [
 ];
 
 const VIEWPORTS = [
-  { width: 1366, height: 768 },
-  { width: 1920, height: 1080 },
-  { width: 1280, height: 720 },
-  { width: 1440, height: 900 }
+  { width: 800, height: 600 },
+  { width: 900, height: 700 },
+  { width: 850, height: 650 },
+  { width: 750, height: 550 }
 ];
 
 // 🎯 NestJS-style logger
@@ -76,7 +76,7 @@ async function launchStealth(browserIndex = 0) {
       "--disable-infobars",
       "--disable-notifications",
       "--disable-popup-blocking",
-      `--window-position=${browserIndex * 50},${browserIndex * 50}` // Offset browser windows
+      `--window-position=${(browserIndex % 3) * 300 + 50},${Math.floor(browserIndex / 3) * 200 + 50}` // Arrange browsers in grid
     ],
   });
 
@@ -115,7 +115,7 @@ async function launchStealth(browserIndex = 0) {
     const originalQuery = window.navigator.permissions.query;
     window.navigator.permissions.query = (parameters) => (
       parameters.name === 'notifications' ?
-        Promise.resolve({ state: Notification.permission }) :
+        Promise.resolve({ state: 'granted', name: 'notifications', onchange: null, addEventListener: () => {}, removeEventListener: () => {}, dispatchEvent: () => false }) :
         originalQuery(parameters)
     );
 
@@ -254,131 +254,15 @@ async function scrapeSearchPage(page, url, browserIndex, retryCount = 0) {
   }
 }
 
-// 🔹 Enhanced school scraper with better error handling
-async function scrapeSchool(browser, link, browserIndex, retryCount = 0) {
-  const maxRetries = 2;
-  const context = `Browser-${browserIndex + 1}`;
-  let page;
-  
-  try {
-    Logger.debug(`Visiting: ${link}`, context);
-    page = await browser.newPage();
-    
-    // Add stealth scripts to new page
-    await page.addInitScript(() => {
-      Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-    });
-
-    await page.goto(link, { 
-      waitUntil: "domcontentloaded",
-      timeout: 30000 
-    });
-
-    // Human-like behavior
-    await page.mouse.move(Math.random() * 500, Math.random() * 500);
-    const delay = randomDelay(2000, 4000);
-    Logger.debug(`Waiting ${delay}ms before scraping content`, context);
-    await page.waitForTimeout(delay);
-
-    // Wait for main content
-    await page.waitForSelector(".postcard__content--primary h1", {
-      timeout: 15000,
-    });
-
-    // Section 1: Basic info
-    const section1 = await page.evaluate(() => {
-      const safeText = (sel) => {
-        try {
-          return document.querySelector(sel)?.innerText?.trim() || "";
-        } catch {
-          return "";
-        }
-      };
-      
-      return {
-        name: safeText(".postcard__content--primary h1"),
-        overallGrade: safeText(".postcard__attr--has-grade .niche__grade"),
-        type: safeText(".postcard__attrs li:nth-child(2)"),
-        grades: safeText(".postcard__attrs li:nth-child(3)"),
-        location: safeText(".postcard__attr.postcard-fact--location"),
-        reviews: safeText(".postcard__attr.postcard__attr--has-reviews span:last-child"),
-      };
-    });
-
-    // Try to load about section
-    try {
-      await page.waitForSelector("#about", { timeout: 8000 });
-      await page.waitForTimeout(randomDelay(1000, 2000));
-    } catch {
-      Logger.debug(`No #about section found for ${section1.name}`, context);
-    }
-
-    // Section 2: Contact info and tags
-    const section2 = await page.evaluate(() => {
-      const safeHref = (sel) => {
-        try {
-          return document.querySelector(sel)?.href || "";
-        } catch {
-          return "";
-        }
-      };
-      
-      const safeText = (sel) => {
-        try {
-          return document.querySelector(sel)?.innerText?.trim() || "";
-        } catch {
-          return "";
-        }
-      };
-
-      const website = safeHref(".fact-with-icon--website a") || safeHref(".school-website a");
-      const phone = safeText(".fact-with-icon--telephone a") || safeText(".school-phone");
-      const address = safeText(".fact-with-icon--address address") || safeText(".school-address");
-      
-      let tags = "";
-      try {
-        tags = [...document.querySelectorAll(".search-tags__wrap__list__tag a")]
-          .map((el) => el.innerText.trim())
-          .join(", ");
-      } catch {
-        tags = "";
-      }
-
-      return { website, phone, address, tags };
-    });
-
-    const result = { url: link, ...section1, ...section2 };
-    Logger.success(`Successfully scraped: ${result.name}`, context);
-    return result;
-
-  } catch (error) {
-    Logger.error(`Error scraping school ${link}: ${error.message}`, context);
-    
-    if (retryCount < maxRetries) {
-      const retryDelay = randomDelay(3000, 6000);
-      Logger.warn(`Retrying school scrape in ${retryDelay}ms...`, context);
-      await page?.waitForTimeout(retryDelay);
-      return scrapeSchool(browser, link, browserIndex, retryCount + 1);
-    }
-    
-    // Return partial data on failure
-    Logger.warn(`Failed to scrape school after ${maxRetries} retries: ${link}`, context);
-    return {
-      url: link,
-      name: "Error - Could not scrape",
-      error: error.message
-    };
-  } finally {
-    if (page) await page.close();
-  }
-}
 
 // 🔹 Process single page with dedicated browser
-async function processPage(pageNum, firstRowTracker) {
+async function processPage(pageNum, firstRowTracker, browserPool) {
   const context = `PageProcessor-${pageNum}`;
   Logger.log(`Starting to process page ${pageNum}`, context);
   
-  const { browser, context: browserContext, browserIndex } = await launchStealth(pageNum - 1);
+  // Get browser from pool instead of creating new one
+  const browserIndex = (pageNum - 1) % CONCURRENT_BROWSERS;
+  const { browser, context: browserContext } = browserPool[browserIndex];
   const page = await browserContext.newPage();
   
   let processedCount = 0;
@@ -397,7 +281,91 @@ async function processPage(pageNum, firstRowTracker) {
       try {
         Logger.log(`Processing school ${index + 1}/${schoolLinks.length} on page ${pageNum}`, context);
         
-        const schoolData = await scrapeSchool(browser, link, browserIndex);
+        // Navigate to school page instead of creating new browser
+        await page.goto(link, { 
+          waitUntil: "domcontentloaded",
+          timeout: 30000 
+        });
+
+        // Add stealth scripts to page
+        await page.addInitScript(() => {
+          Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+        });
+
+        // Human-like behavior
+        await page.mouse.move(Math.random() * 500, Math.random() * 500);
+        const schoolDelay = randomDelay(2000, 4000);
+        Logger.debug(`Waiting ${schoolDelay}ms before scraping content`, context);
+        await page.waitForTimeout(schoolDelay);
+
+        // Wait for main content
+        await page.waitForSelector(".postcard__content--primary h1", {
+          timeout: 15000,
+        });
+
+        // Section 1: Basic info
+        const section1 = await page.evaluate(() => {
+          const safeText = (sel) => {
+            try {
+              return document.querySelector(sel)?.innerText?.trim() || "";
+            } catch {
+              return "";
+            }
+          };
+          
+          return {
+            name: safeText(".postcard__content--primary h1"),
+            overallGrade: safeText(".postcard__attr--has-grade .niche__grade"),
+            type: safeText(".postcard__attrs li:nth-child(2)"),
+            grades: safeText(".postcard__attrs li:nth-child(3)"),
+            location: safeText(".postcard__attr.postcard-fact--location"),
+            reviews: safeText(".postcard__attr.postcard__attr--has-reviews span:last-child"),
+          };
+        });
+
+        // Try to load about section
+        try {
+          await page.waitForSelector("#about", { timeout: 8000 });
+          await page.waitForTimeout(randomDelay(1000, 2000));
+        } catch {
+          Logger.debug(`No #about section found for ${section1.name}`, context);
+        }
+
+        // Section 2: Contact info and tags
+        const section2 = await page.evaluate(() => {
+          const safeHref = (sel) => {
+            try {
+              return document.querySelector(sel)?.href || "";
+            } catch {
+              return "";
+            }
+          };
+          
+          const safeText = (sel) => {
+            try {
+              return document.querySelector(sel)?.innerText?.trim() || "";
+            } catch {
+              return "";
+            }
+          };
+
+          const website = safeHref(".fact-with-icon--website a") || safeHref(".school-website a");
+          const phone = safeText(".fact-with-icon--telephone a") || safeText(".school-phone");
+          const address = safeText(".fact-with-icon--address address") || safeText(".school-address");
+          
+          let tags = "";
+          try {
+            tags = [...document.querySelectorAll(".search-tags__wrap__list__tag a")]
+              .map((el) => el.textContent?.trim() || "")
+              .join(", ");
+          } catch {
+            tags = "";
+          }
+
+          return { website, phone, address, tags };
+        });
+
+        const schoolData = { url: link, ...section1, ...section2 };
         
         // Check if this is the first row across all processes
         const isFirstRow = firstRowTracker.isFirst;
@@ -411,9 +379,9 @@ async function processPage(pageNum, firstRowTracker) {
         Logger.success(`Saved school data: ${schoolData.name || 'Unknown'}`, context);
         
         // Random delay between schools
-        const delay = randomDelay(3000, 8000);
-        Logger.debug(`Waiting ${delay}ms before next school...`, context);
-        await page.waitForTimeout(delay);
+        const schoolDelay2 = randomDelay(3000, 8000);
+        Logger.debug(`Waiting ${schoolDelay2}ms before next school...`, context);
+        await page.waitForTimeout(schoolDelay2);
         
       } catch (error) {
         errorCount++;
@@ -425,8 +393,8 @@ async function processPage(pageNum, firstRowTracker) {
     Logger.error(`Critical error processing page ${pageNum}: ${error.message}`, context);
     errorCount++;
   } finally {
-    Logger.log(`Closing browser for page ${pageNum}`, context);
-    await browser.close();
+    Logger.log(`Closing page for page ${pageNum}`, context);
+    await page.close();
     Logger.success(`Page ${pageNum} completed. Processed: ${processedCount}, Errors: ${errorCount}`, context);
   }
 
@@ -441,6 +409,14 @@ async function main() {
   if (fs.existsSync(FILE_NAME)) {
     fs.unlinkSync(FILE_NAME);
     Logger.log("Cleared old CSV file", 'MainProcess');
+  }
+
+  // Create browser pool
+  Logger.log(`Creating browser pool with ${CONCURRENT_BROWSERS} browsers`, 'MainProcess');
+  const browserPool = [];
+  for (let i = 0; i < CONCURRENT_BROWSERS; i++) {
+    const browserInstance = await launchStealth(i);
+    browserPool.push(browserInstance);
   }
 
   // Shared tracker for first row
@@ -461,7 +437,7 @@ async function main() {
       Logger.log(`Processing pages ${startPage}-${endPage} concurrently`, 'MainProcess');
       
       // Process pages in parallel
-      const promises = pageRange.map(pageNum => processPage(pageNum, firstRowTracker));
+      const promises = pageRange.map(pageNum => processPage(pageNum, firstRowTracker, browserPool));
       const results = await Promise.allSettled(promises);
       
       // Collect results
@@ -488,6 +464,16 @@ async function main() {
   } catch (error) {
     Logger.error(`Critical error in main process: ${error.message}`, 'MainProcess');
   } finally {
+    // Close all browsers in pool
+    Logger.log("Closing browser pool", 'MainProcess');
+    for (const { browser } of browserPool) {
+      try {
+        await browser.close();
+      } catch (error) {
+        Logger.error(`Error closing browser: ${error.message}`, 'MainProcess');
+      }
+    }
+    
     Logger.success(`Scraping completed!`, 'MainProcess');
     Logger.log(`Total schools processed: ${totalProcessed}`, 'MainProcess');
     Logger.error(`Total errors: ${totalErrors}`, 'MainProcess');
